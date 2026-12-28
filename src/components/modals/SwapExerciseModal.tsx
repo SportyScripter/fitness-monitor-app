@@ -66,21 +66,38 @@ export const SwapExerciseModal: React.FC<SwapExerciseModalProps> = ({
     [customExercises]
   );
 
-  // Pre-index last logged date per normalized exercise name for quick history badge
-  const lastLoggedDateByName = useMemo(() => {
-    const map = new Map<string, string>();
+  // Pre-index last logged date per normalized exercise name and exerciseId for quick history lookup
+  const { lastLoggedDateByName, lastLoggedDateById } = useMemo(() => {
+    const byName = new Map<string, string>();
+    const byId = new Map<string, string>();
     (workoutLogs || []).forEach((log) => {
-      const norm = normalizeExerciseName(log.exerciseName);
-      if (!norm) return;
+      if (log.completed === false) return;
       const dateStr = log.dateStr || log.timestamp?.split('T')[0] || '';
       if (!dateStr) return;
-      const prev = map.get(norm);
-      if (!prev || dateStr > prev) {
-        map.set(norm, dateStr);
+
+      const norm = normalizeExerciseName(log.exerciseName);
+      if (norm) {
+        const prev = byName.get(norm);
+        if (!prev || dateStr > prev) {
+          byName.set(norm, dateStr);
+        }
+      }
+      if (log.exerciseId) {
+        const prevId = byId.get(log.exerciseId);
+        if (!prevId || dateStr > prevId) {
+          byId.set(log.exerciseId, dateStr);
+        }
       }
     });
-    return map;
+    return { lastLoggedDateByName: byName, lastLoggedDateById: byId };
   }, [workoutLogs]);
+
+  const getLastLoggedDate = (item: UnifiedCatalogItem): string | undefined => {
+    const byName = lastLoggedDateByName.get(normalizeExerciseName(item.name));
+    const byId = lastLoggedDateById.get(item.id);
+    if (byName && byId) return byName > byId ? byName : byId;
+    return byName || byId;
+  };
 
   const currentNormName = normalizeExerciseName(currentExercise.name);
 
@@ -223,11 +240,29 @@ export const SwapExerciseModal: React.FC<SwapExerciseModalProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center justify-between text-[10px] text-neutral-400 px-0.5">
-            <span>
-              Zachowane zostaną: <strong className="text-neutral-200">{plannedSetsCount} serie</strong> • przerwa <strong className="text-neutral-200">{restSec}s</strong>
+          <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-400 px-0.5">
+            <span className="truncate">
+              {selectedItem ? (
+                getLastLoggedDate(selectedItem) ? (
+                  <>
+                    Zaciągnie serie z ostatniego wykonania (
+                    <strong className="text-amber-300">{getLastLoggedDate(selectedItem)}</strong>) • przerwa{' '}
+                    <strong className="text-neutral-200">{restSec}s</strong>
+                  </>
+                ) : (
+                  <>
+                    Brak historii — zachowa: <strong className="text-neutral-200">{plannedSetsCount} serie</strong> • przerwa{' '}
+                    <strong className="text-neutral-200">{restSec}s</strong>
+                  </>
+                )
+              ) : (
+                <>
+                  Automatycznie zaciąga ostatnie serie z historii (lub zachowa{' '}
+                  <strong className="text-neutral-200">{plannedSetsCount} serie</strong> • {restSec}s)
+                </>
+              )}
             </span>
-            <span className="font-mono-numbers">
+            <span className="font-mono-numbers shrink-0">
               Wyniki: {filteredItems.length}
             </span>
           </div>
@@ -239,7 +274,7 @@ export const SwapExerciseModal: React.FC<SwapExerciseModalProps> = ({
             filteredItems.map((item) => {
               const isSelected = selectedItem?.id === item.id;
               const isSameAsCurrent = normalizeExerciseName(item.name) === currentNormName;
-              const lastDate = lastLoggedDateByName.get(normalizeExerciseName(item.name));
+              const lastDate = getLastLoggedDate(item);
 
               return (
                 <button

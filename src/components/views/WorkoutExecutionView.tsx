@@ -129,7 +129,8 @@ import { ExerciseEditModal } from '../modals/ExerciseEditModal';
 import { CopyWorkoutModal } from '../modals/CopyWorkoutModal';
 import { SwapExerciseModal } from '../modals/SwapExerciseModal';
 import { calculateDayPlannedTonnage } from '../../utils/tonnageUtils';
-import { UnifiedCatalogItem } from '../../utils/customExercisesUtils';
+import { UnifiedCatalogItem, normalizeExerciseName } from '../../utils/customExercisesUtils';
+import { paceToSpeed } from '../../utils/runningUtils';
 
 interface SortableWorkoutDayTileProps {
   day: WorkoutDay;
@@ -759,9 +760,15 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
     });
   };
 
-  // Swap an exercise in-place while preserving planned set count & rests and keeping historical logs untouched
+  // Swap an exercise in-place: auto-pull sets from latest historical execution (deep-cloned & uncompleted),
+  // or fall back to preserving the slot's set count & rest intervals when no history exists.
   const handleConfirmSwapExercise = (selectedItem: UnifiedCatalogItem) => {
     if (!selectedDay || !exerciseToSwap) return;
+
+    const deepClone = <T,>(value: T): T =>
+      typeof structuredClone === 'function'
+        ? structuredClone(value)
+        : JSON.parse(JSON.stringify(value));
 
     const targetIsCardio = selectedItem.category === 'cardio';
     const prevIsCardio =
@@ -775,48 +782,212 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
     const preservedRestBetweenSec = exerciseToSwap.restBetweenSetsSec || preservedRestSec;
     const preservedRestAfterSec = exerciseToSwap.restAfterExerciseSec || 120;
 
+    // 1. Search workoutLogs for the latest completed execution of the newly selected exercise
+    //    matching by normalized exercise name (trim().toLowerCase()) OR template/exercise ID
+    const targetNormName = normalizeExerciseName(selectedItem.name);
+    const matchingLogs = (workoutLogs || []).filter((log) => {
+      if (log.completed === false) return false;
+      const nameMatch = Boolean(
+        targetNormName && normalizeExerciseName(log.exerciseName) === targetNormName
+      );
+      const idMatch = Boolean(selectedItem.id && log.exerciseId === selectedItem.id);
+      return nameMatch || idMatch;
+    });
+
+    const sortedMatchingLogs = [...matchingLogs].sort((a, b) => {
+      const dateA = a.dateStr || a.timestamp?.split('T')[0] || '';
+      const dateB = b.dateStr || b.timestamp?.split('T')[0] || '';
+      const dateDiff = dateB.localeCompare(dateA);
+      if (dateDiff !== 0) return dateDiff;
+      return (b.timestamp || '').localeCompare(a.timestamp || '');
+    });
+
+    let latestSessionSets: WorkoutLogEntry[] = [];
+    if (sortedMatchingLogs.length > 0) {
+      const latestLog = sortedMatchingLogs[0];
+      const latestDate = latestLog.dateStr || latestLog.timestamp?.split('T')[0] || '';
+
+      const rawSessionLogs = sortedMatchingLogs.filter((l) => {
+        const logDate = l.dateStr || l.timestamp?.split('T')[0] || '';
+        if (latestLog.sessionId) {
+          return l.sessionId === latestLog.sessionId && (!latestDate || logDate === latestDate);
+        }
+        if (latestLog.dayId) {
+          return l.dayId === latestLog.dayId && logDate === latestDate;
+        }
+        return logDate === latestDate;
+      });
+
+      // Deep-clone historical entries so subsequent edits can NEVER mutate workoutLogs
+      const clonedSessionLogs = deepClone(rawSessionLogs);
+
+      // Deduplicate by setNumber (latest timestamp wins) and order ascending
+      const bySetNumber = new Map<number, WorkoutLogEntry>();
+      clonedSessionLogs
+        .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''))
+        .forEach((entry, idx) => {
+          const setNum =
+            typeof entry.setNumber === 'number' && entry.setNumber > 0 ? entry.setNumber : idx + 1;
+          bySetNumber.set(setNum, entry);
+        });
+
+      latestSessionSets = Array.from(bySetNumber.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, entry]) => entry);
+    }
+
+    const hasHistory = latestSessionSets.length > 0;
     let nextPlannedSetsDetails: ExercisePlannedSet[];
-    if (
+    let nextTargetRepsRange = exerciseToSwap.targetRepsRange || selectedItem.defaultReps || '8-12';
+    let nextUnit: ExerciseUnit = targetIsCardio
+      ? ((selectedItem.distanceUnit as ExerciseUnit) || 'm')
+      : prevIsCardio
+      ? 'kg'
+      : exerciseToSwap.unit || 'kg';
+
+    if (hasHistory) {
+      if (targetIsCardio) {
+        nextPlannedSetsDetails = latestSessionSets.map((s, idx) => {
+          const distanceUnit: 'm' | 'km' =
+            s.distanceUnit === 'km' || s.distanceUnit === 'm'
+              ? s.distanceUnit
+              : s.targetDistance === undefined && s.distanceKm !== undefined
+              ? 'km'
+              : selectedItem.distanceUnit || 'm';
+          const distance =
+            typeof s.targetDistance === 'number' && Number.isFinite(s.targetDistance)
+              ? s.targetDistance
+              : typeof s.distanceKm === 'number' && Number.isFinite(s.distanceKm)
+              ? s.distanceKm
+              : selectedItem.distance || 800;
+          const pace = s.actualPace || s.targetPace || selectedItem.pace || '4:20';
+          const computedSpeed =
+            typeof s.speed === 'number' && Number.isFinite(s.speed) && s.speed > 0
+              ? s.speed
+              : paceToSpeed(pace, true) ?? undefined;
+          const hr = s.actualHR || s.targetHR || selectedItem.targetHr || 165;
+
+          return {
+            setNumber: idx + 1,
+            reps: 1,
+            weightKg: 0,
+            weight: 0,
+            rir: typeof s.rir === 'number' ? s.rir : exerciseToSwap.targetRIR ?? 2,
+            rpe: typeof s.rpe === 'number' ? s.rpe : exerciseToSwap.targetRPE ?? 8,
+            distance,
+            distanceUnit,
+            pace,
+            speed: computedSpeed,
+            targetHr: hr,
+            targetHR: hr,
+            completed: false,
+            isCompleted: false,
+          };
+        });
+
+        const firstCardio = nextPlannedSetsDetails[0];
+        nextUnit = ((firstCardio?.distanceUnit as ExerciseUnit) ||
+          (selectedItem.distanceUnit as ExerciseUnit) ||
+          'm') as ExerciseUnit;
+        nextTargetRepsRange = `${firstCardio?.distance ?? selectedItem.distance ?? 800}${
+          firstCardio?.distanceUnit ?? selectedItem.distanceUnit ?? 'm'
+        }`;
+      } else {
+        nextPlannedSetsDetails = latestSessionSets.map((s, idx) => {
+          const weightVal =
+            typeof s.weightKg === 'number' && Number.isFinite(s.weightKg) ? s.weightKg : 0;
+          const repsVal =
+            typeof s.reps === 'number' && Number.isFinite(s.reps) && s.reps > 0 ? s.reps : 8;
+
+          return {
+            setNumber: idx + 1,
+            reps: repsVal,
+            weightKg: weightVal,
+            weight: weightVal,
+            rir:
+              typeof s.rir === 'number'
+                ? s.rir
+                : exerciseToSwap.targetRIR ?? selectedItem.defaultRIR ?? 2,
+            rpe:
+              typeof s.rpe === 'number'
+                ? s.rpe
+                : exerciseToSwap.targetRPE ?? selectedItem.defaultRPE ?? 8,
+            completed: false,
+            isCompleted: false,
+          };
+        });
+
+        const repsList = nextPlannedSetsDetails
+          .map((s) => Number(s.reps))
+          .filter((r) => Number.isFinite(r) && r > 0);
+        if (repsList.length > 0) {
+          const minR = Math.min(...repsList);
+          const maxR = Math.max(...repsList);
+          nextTargetRepsRange = minR === maxR ? `${minR}` : `${minR}-${maxR}`;
+        }
+        const firstLogUnit = latestSessionSets[0]?.unit;
+        if (firstLogUnit === 'kg' || firstLogUnit === 'lb') {
+          nextUnit = firstLogUnit;
+        }
+      }
+    } else if (
       Array.isArray(exerciseToSwap.plannedSetsDetails) &&
       exerciseToSwap.plannedSetsDetails.length > 0 &&
       prevIsCardio === targetIsCardio
     ) {
-      // Same category: preserve every set slot (count, reps/distance, weight/pace, RIR/RPE) while clearing completion flags
-      nextPlannedSetsDetails = exerciseToSwap.plannedSetsDetails.map((s, idx) => ({
+      // Fallback (no history), same category: deep-clone existing set slots & reset completion flags
+      nextPlannedSetsDetails = deepClone(exerciseToSwap.plannedSetsDetails).map((s, idx) => ({
         ...s,
         setNumber: idx + 1,
         completed: false,
         isCompleted: false,
       }));
     } else if (targetIsCardio) {
-      // Switching strength -> cardio: keep exact planned set count with clean cardio defaults
+      // Fallback (no history), switching strength -> cardio: preserve exact planned set count with cardio defaults
+      const defaultPace = selectedItem.pace || '4:20';
+      const defaultSpeed = paceToSpeed(defaultPace, true) ?? undefined;
       nextPlannedSetsDetails = Array.from({ length: preservedSetsCount }, (_, idx) => ({
         setNumber: idx + 1,
         reps: 1,
         weightKg: 0,
+        weight: 0,
         rir: exerciseToSwap.targetRIR ?? 2,
         rpe: exerciseToSwap.targetRPE ?? 8,
         distance: selectedItem.distance || 800,
         distanceUnit: selectedItem.distanceUnit || 'm',
-        pace: selectedItem.pace || '4:20',
+        pace: defaultPace,
+        speed: defaultSpeed,
         targetHr: selectedItem.targetHr || 165,
         targetHR: selectedItem.targetHr || 165,
         completed: false,
         isCompleted: false,
       }));
+      nextTargetRepsRange = `${selectedItem.distance || 800}${selectedItem.distanceUnit || 'm'}`;
     } else {
-      // Switching cardio -> strength: keep exact planned set count with clean strength defaults
+      // Fallback (no history), switching cardio -> strength: preserve exact planned set count with strength defaults
       const defaultReps = parseInt(String(selectedItem.defaultReps || '8').split('-')[0], 10) || 8;
+      const defaultWeight = selectedItem.defaultWeight || 0;
       nextPlannedSetsDetails = Array.from({ length: preservedSetsCount }, (_, idx) => ({
         setNumber: idx + 1,
         reps: defaultReps,
-        weightKg: selectedItem.defaultWeight || 0,
+        weightKg: defaultWeight,
+        weight: defaultWeight,
         rir: exerciseToSwap.targetRIR ?? selectedItem.defaultRIR ?? 2,
         rpe: exerciseToSwap.targetRPE ?? selectedItem.defaultRPE ?? 8,
         completed: false,
         isCompleted: false,
       }));
+      nextTargetRepsRange = selectedItem.defaultReps || `${defaultReps}`;
     }
+
+    const nextPlannedSetsCount = nextPlannedSetsDetails.length;
+    const nextStrengthDefaultWeight = targetIsCardio
+      ? 0
+      : hasHistory
+      ? nextPlannedSetsDetails[0]?.weightKg ?? 0
+      : prevIsCardio
+      ? selectedItem.defaultWeight || 0
+      : exerciseToSwap.defaultWeightKg || nextPlannedSetsDetails[0]?.weightKg || 0;
 
     // Generate a fresh slot ID so historical logs referencing the old exerciseId never leak into the swapped slot
     const swappedExercise: Exercise = {
@@ -832,10 +1003,9 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
         ? normalizeMuscleGroup(selectedItem.muscleGroup)
         : exerciseToSwap.muscleGroup || 'Klatka piersiowa',
       secondaryMuscleGroup: targetIsCardio ? undefined : selectedItem.secondaryMuscleGroup,
-      unit: targetIsCardio
-        ? ((selectedItem.distanceUnit as ExerciseUnit) || 'm')
-        : (prevIsCardio ? 'kg' : exerciseToSwap.unit || 'kg'),
-      plannedSets: preservedSetsCount,
+      unit: nextUnit,
+      plannedSets: nextPlannedSetsCount,
+      targetRepsRange: nextTargetRepsRange,
       plannedSetsDetails: nextPlannedSetsDetails,
       restSeconds: preservedRestSec,
       restBetweenSetsSec: preservedRestBetweenSec,
@@ -847,16 +1017,19 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
             targetPace: nextPlannedSetsDetails[0]?.pace ?? selectedItem.pace ?? '4:20',
             targetHR: nextPlannedSetsDetails[0]?.targetHr ?? selectedItem.targetHr ?? 165,
             defaultWeightKg: 0,
+            weight: 0,
+            weightKg: 0,
+            targetWeight: 0,
           }
         : {
             targetDistance: undefined,
             distanceUnit: undefined,
             targetPace: undefined,
             targetHR: undefined,
-            defaultWeightKg:
-              prevIsCardio
-                ? selectedItem.defaultWeight || 0
-                : exerciseToSwap.defaultWeightKg || 0,
+            defaultWeightKg: nextStrengthDefaultWeight,
+            weight: nextStrengthDefaultWeight,
+            weightKg: nextStrengthDefaultWeight,
+            targetWeight: nextStrengthDefaultWeight,
           }),
       hyroxRelevance: selectedItem.hyroxRelevance || exerciseToSwap.hyroxRelevance || '',
       techniqueNotes: selectedItem.techniqueNotes || '',
