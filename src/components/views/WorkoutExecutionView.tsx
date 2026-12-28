@@ -25,7 +25,8 @@ import {
   ArrowDown,
   GripVertical,
   X,
-  Calendar
+  Calendar,
+  RefreshCw
 } from 'lucide-react';
 import {
   DndContext,
@@ -115,7 +116,9 @@ import {
   MesocyclePhase,
   WorkoutLogEntry,
   ExerciseUnit,
-  ExercisePlannedSet
+  ExercisePlannedSet,
+  CustomExercise,
+  normalizeMuscleGroup
 } from '../../types/hyrox';
 import { ExerciseChartModal } from '../modals/ExerciseChartModal';
 import { PreviousWorkoutModal } from '../modals/PreviousWorkoutModal';
@@ -124,7 +127,9 @@ import { EditWeekParamsModal } from '../modals/EditWeekParamsModal';
 import { DaySettingsModal } from '../modals/DaySettingsModal';
 import { ExerciseEditModal } from '../modals/ExerciseEditModal';
 import { CopyWorkoutModal } from '../modals/CopyWorkoutModal';
+import { SwapExerciseModal } from '../modals/SwapExerciseModal';
 import { calculateDayPlannedTonnage } from '../../utils/tonnageUtils';
+import { UnifiedCatalogItem } from '../../utils/customExercisesUtils';
 
 interface SortableWorkoutDayTileProps {
   day: WorkoutDay;
@@ -402,6 +407,8 @@ interface WorkoutExecutionViewProps {
     targetWeek: number,
     progressionDeltaKg: number
   ) => void;
+  customExercises?: CustomExercise[];
+  onRegisterCustomExercise?: (exercise: Exercise) => void;
 }
 
 export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
@@ -432,6 +439,8 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
   onDeleteDay,
   onCopyDayToWeek,
   onCopyEntireWeekTo,
+  customExercises = [],
+  onRegisterCustomExercise,
 }) => {
   const [chartExerciseName, setChartExerciseName] = useState<string | null>(null);
   const [isPreviousWorkoutModalOpen, setIsPreviousWorkoutModalOpen] = useState(false);
@@ -447,6 +456,7 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
   const [isCopyWorkoutModalOpen, setIsCopyWorkoutModalOpen] = useState(false);
   const [isExerciseEditModalOpen, setIsExerciseEditModalOpen] = useState(false);
   const [exerciseToEdit, setExerciseToEdit] = useState<Exercise | null>(null);
+  const [exerciseToSwap, setExerciseToSwap] = useState<Exercise | null>(null);
   const [openKebabExerciseId, setOpenKebabExerciseId] = useState<string | null>(null);
 
   // Exercise Reorder State with Wiggle Effect
@@ -733,6 +743,7 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
   // Exercise plan edit & reorder actions
   const handleSaveExercise = (savedExercise: Exercise) => {
     if (!selectedDay) return;
+    onRegisterCustomExercise?.(savedExercise);
     const exists = selectedDay.exercises?.some((e) => e.id === savedExercise.id);
     let updatedExercises: Exercise[];
     if (exists) {
@@ -746,6 +757,124 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
       ...selectedDay,
       exercises: updatedExercises,
     });
+  };
+
+  // Swap an exercise in-place while preserving planned set count & rests and keeping historical logs untouched
+  const handleConfirmSwapExercise = (selectedItem: UnifiedCatalogItem) => {
+    if (!selectedDay || !exerciseToSwap) return;
+
+    const targetIsCardio = selectedItem.category === 'cardio';
+    const prevIsCardio =
+      exerciseToSwap.category === 'cardio' || exerciseToSwap.exerciseType === 'RUNNING';
+    const preservedSetsCount =
+      Array.isArray(exerciseToSwap.plannedSetsDetails) && exerciseToSwap.plannedSetsDetails.length > 0
+        ? exerciseToSwap.plannedSetsDetails.length
+        : Math.max(1, exerciseToSwap.plannedSets || 1);
+
+    const preservedRestSec = exerciseToSwap.restSeconds || exerciseToSwap.restBetweenSetsSec || 90;
+    const preservedRestBetweenSec = exerciseToSwap.restBetweenSetsSec || preservedRestSec;
+    const preservedRestAfterSec = exerciseToSwap.restAfterExerciseSec || 120;
+
+    let nextPlannedSetsDetails: ExercisePlannedSet[];
+    if (
+      Array.isArray(exerciseToSwap.plannedSetsDetails) &&
+      exerciseToSwap.plannedSetsDetails.length > 0 &&
+      prevIsCardio === targetIsCardio
+    ) {
+      // Same category: preserve every set slot (count, reps/distance, weight/pace, RIR/RPE) while clearing completion flags
+      nextPlannedSetsDetails = exerciseToSwap.plannedSetsDetails.map((s, idx) => ({
+        ...s,
+        setNumber: idx + 1,
+        completed: false,
+        isCompleted: false,
+      }));
+    } else if (targetIsCardio) {
+      // Switching strength -> cardio: keep exact planned set count with clean cardio defaults
+      nextPlannedSetsDetails = Array.from({ length: preservedSetsCount }, (_, idx) => ({
+        setNumber: idx + 1,
+        reps: 1,
+        weightKg: 0,
+        rir: exerciseToSwap.targetRIR ?? 2,
+        rpe: exerciseToSwap.targetRPE ?? 8,
+        distance: selectedItem.distance || 800,
+        distanceUnit: selectedItem.distanceUnit || 'm',
+        pace: selectedItem.pace || '4:20',
+        targetHr: selectedItem.targetHr || 165,
+        targetHR: selectedItem.targetHr || 165,
+        completed: false,
+        isCompleted: false,
+      }));
+    } else {
+      // Switching cardio -> strength: keep exact planned set count with clean strength defaults
+      const defaultReps = parseInt(String(selectedItem.defaultReps || '8').split('-')[0], 10) || 8;
+      nextPlannedSetsDetails = Array.from({ length: preservedSetsCount }, (_, idx) => ({
+        setNumber: idx + 1,
+        reps: defaultReps,
+        weightKg: selectedItem.defaultWeight || 0,
+        rir: exerciseToSwap.targetRIR ?? selectedItem.defaultRIR ?? 2,
+        rpe: exerciseToSwap.targetRPE ?? selectedItem.defaultRPE ?? 8,
+        completed: false,
+        isCompleted: false,
+      }));
+    }
+
+    // Generate a fresh slot ID so historical logs referencing the old exerciseId never leak into the swapped slot
+    const swappedExercise: Exercise = {
+      ...exerciseToSwap,
+      id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      templateId: selectedItem.id,
+      name: selectedItem.name,
+      category: targetIsCardio ? 'cardio' : 'strength',
+      exerciseType: targetIsCardio ? 'RUNNING' : 'STRENGTH',
+      muscleGroup: targetIsCardio
+        ? undefined
+        : selectedItem.muscleGroup
+        ? normalizeMuscleGroup(selectedItem.muscleGroup)
+        : exerciseToSwap.muscleGroup || 'Klatka piersiowa',
+      secondaryMuscleGroup: targetIsCardio ? undefined : selectedItem.secondaryMuscleGroup,
+      unit: targetIsCardio
+        ? ((selectedItem.distanceUnit as ExerciseUnit) || 'm')
+        : (prevIsCardio ? 'kg' : exerciseToSwap.unit || 'kg'),
+      plannedSets: preservedSetsCount,
+      plannedSetsDetails: nextPlannedSetsDetails,
+      restSeconds: preservedRestSec,
+      restBetweenSetsSec: preservedRestBetweenSec,
+      restAfterExerciseSec: preservedRestAfterSec,
+      ...(targetIsCardio
+        ? {
+            targetDistance: nextPlannedSetsDetails[0]?.distance ?? selectedItem.distance ?? 800,
+            distanceUnit: nextPlannedSetsDetails[0]?.distanceUnit ?? selectedItem.distanceUnit ?? 'm',
+            targetPace: nextPlannedSetsDetails[0]?.pace ?? selectedItem.pace ?? '4:20',
+            targetHR: nextPlannedSetsDetails[0]?.targetHr ?? selectedItem.targetHr ?? 165,
+            defaultWeightKg: 0,
+          }
+        : {
+            targetDistance: undefined,
+            distanceUnit: undefined,
+            targetPace: undefined,
+            targetHR: undefined,
+            defaultWeightKg:
+              prevIsCardio
+                ? selectedItem.defaultWeight || 0
+                : exerciseToSwap.defaultWeightKg || 0,
+          }),
+      hyroxRelevance: selectedItem.hyroxRelevance || exerciseToSwap.hyroxRelevance || '',
+      techniqueNotes: selectedItem.techniqueNotes || '',
+      isCompleted: false,
+      completed: false,
+      loggedSets: [],
+      completedSets: [],
+    };
+
+    const updatedExercises = (selectedDay.exercises || []).map((ex) =>
+      ex.id === exerciseToSwap.id ? swappedExercise : ex
+    );
+
+    onUpdateDay({
+      ...selectedDay,
+      exercises: updatedExercises,
+    });
+    setExerciseToSwap(null);
   };
 
   const handleDeleteExerciseFromPlan = (exerciseId: string) => {
@@ -1670,6 +1799,18 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
 
                                   <button
                                     type="button"
+                                    onClick={() => {
+                                      setOpenKebabExerciseId(null);
+                                      setExerciseToSwap(exercise);
+                                    }}
+                                    className="w-full px-3 py-2 text-left hover:bg-neutral-800 text-neutral-200 flex items-center gap-2 font-medium cursor-pointer"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5 text-amber-400" />
+                                    <span>Podmień ćwiczenie</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
                                     disabled={index === 0}
                                     onClick={() => {
                                       setOpenKebabExerciseId(null);
@@ -2124,6 +2265,7 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
             setExerciseToEdit(null);
           }}
           exerciseToEdit={exerciseToEdit}
+          customExercises={customExercises}
           onSaveExercise={(savedExercise) => {
             handleSaveExercise(savedExercise);
             setIsExerciseEditModalOpen(false);
@@ -2134,6 +2276,18 @@ export const WorkoutExecutionView: React.FC<WorkoutExecutionViewProps> = ({
             setIsExerciseEditModalOpen(false);
             setExerciseToEdit(null);
           }}
+        />
+      )}
+
+      {/* 4b. Quick Swap Exercise Modal */}
+      {exerciseToSwap && selectedDay && (
+        <SwapExerciseModal
+          isOpen={!!exerciseToSwap}
+          onClose={() => setExerciseToSwap(null)}
+          currentExercise={exerciseToSwap}
+          customExercises={customExercises}
+          workoutLogs={workoutLogs}
+          onConfirmSwap={handleConfirmSwapExercise}
         />
       )}
 

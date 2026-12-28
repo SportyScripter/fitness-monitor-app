@@ -11,14 +11,16 @@ import {
   onSnapshot,
   Unsubscribe
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db, handleFirestoreError, isFirestoreNetworkError, OperationType } from '../firebase';
 import {
   TrainingCycleCatalog,
   WorkoutLogEntry,
-  DailyRecoveryData
+  DailyRecoveryData,
+  CustomExercise
 } from '../types/hyrox';
 import { BodyMeasurement } from '../types/measurements';
 import { sanitizeAndDeduplicateLogs } from '../utils/dateUtils';
+import { sanitizeCustomExercises } from '../utils/customExercisesUtils';
 import { DEFAULT_TRAINING_CYCLES } from '../data/defaultCycles';
 
 // Local Storage Keys
@@ -27,6 +29,7 @@ export const LOCAL_STORAGE_ACTIVE_CYCLE_KEY = 'hyrox_active_cycle_id';
 export const LOCAL_STORAGE_LOGS_KEY = 'hyrox_workout_logs';
 export const LOCAL_STORAGE_RECOVERY_KEY = 'hyrox_recovery_history';
 export const LOCAL_STORAGE_MEASUREMENTS_KEY = 'training_app_body_measurements';
+export const LOCAL_STORAGE_CUSTOM_EXERCISES_KEY = 'hyrox_custom_exercises';
 export const LOCAL_STORAGE_LAST_UPDATED_KEY = 'hyrox_last_updated';
 const LOCAL_STORAGE_MIGRATED_PREFIX = 'hyrox_device_migrated_';
 
@@ -36,11 +39,13 @@ export interface LocalTrainingData {
   logs: WorkoutLogEntry[];
   recovery: DailyRecoveryData[];
   measurements: BodyMeasurement[];
+  customExercises: CustomExercise[];
   lastUpdated: number | null;
   hasAnyData: boolean;
   hasLogs: boolean;
   hasCycles: boolean;
   hasMeasurements: boolean;
+  hasCustomExercises: boolean;
 }
 
 /**
@@ -98,6 +103,7 @@ export function readLocalTrainingData(): LocalTrainingData {
   let logs: WorkoutLogEntry[] = [];
   let recovery: DailyRecoveryData[] = [];
   let measurements: BodyMeasurement[] = [];
+  let customExercises: CustomExercise[] = [];
   let activeCycleId = '';
 
   try {
@@ -153,6 +159,16 @@ export function readLocalTrainingData(): LocalTrainingData {
     console.warn('Błąd odczytu pomiarów z localStorage:', err);
   }
 
+  try {
+    const rawCustom = localStorage.getItem(LOCAL_STORAGE_CUSTOM_EXERCISES_KEY);
+    if (rawCustom) {
+      const parsed = JSON.parse(rawCustom);
+      customExercises = sanitizeCustomExercises(parsed);
+    }
+  } catch (err) {
+    console.warn('Błąd odczytu własnych ćwiczeń z localStorage:', err);
+  }
+
   if (!activeCycleId && cycles.length > 0) {
     activeCycleId = cycles[0].id;
   }
@@ -162,7 +178,8 @@ export function readLocalTrainingData(): LocalTrainingData {
   const hasCycles = cycles.length > 0;
   const hasRecovery = recovery.length > 0;
   const hasMeasurements = measurements.length > 0;
-  const hasAnyData = hasLogs || hasCycles || hasRecovery || hasMeasurements;
+  const hasCustomExercises = customExercises.length > 0;
+  const hasAnyData = hasLogs || hasCycles || hasRecovery || hasMeasurements || hasCustomExercises;
 
   return {
     cycles,
@@ -170,11 +187,13 @@ export function readLocalTrainingData(): LocalTrainingData {
     logs,
     recovery,
     measurements,
+    customExercises,
     lastUpdated,
     hasAnyData,
     hasLogs,
     hasCycles,
     hasMeasurements,
+    hasCustomExercises,
   };
 }
 
@@ -210,6 +229,7 @@ export interface CloudSyncStatus {
   cloudLogs: WorkoutLogEntry[];
   cloudRecovery: DailyRecoveryData[];
   cloudMeasurements: BodyMeasurement[];
+  cloudCustomExercises: CustomExercise[];
   cloudLastUpdated: number | null;
   localLastUpdated: number | null;
   isCloudMigrated: boolean;
@@ -223,6 +243,7 @@ export interface CloudSyncStatus {
  */
 export async function fetchCloudLastUpdated(userId: string): Promise<number | null> {
   if (!userId) return null;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
   const userDocRef = doc(db, 'users', userId);
   try {
     const snap = await getDocFromServer(userDocRef).catch(() => getDoc(userDocRef));
@@ -230,8 +251,11 @@ export async function fetchCloudLastUpdated(userId: string): Promise<number | nu
     const data = snap.data();
     return parseTimestampMillis(data?.lastUpdated ?? data?.updatedAt);
   } catch (error) {
+    if (isFirestoreNetworkError(error)) {
+      console.warn('[Firestore] Brak połączenia z chmurą podczas odczytu lastUpdated.');
+      return null;
+    }
     handleFirestoreError(error, OperationType.GET, `users/${userId}`);
-    return null;
   }
 }
 
@@ -267,11 +291,15 @@ export async function checkCloudSyncStatus(userId: string): Promise<CloudSyncSta
     const cloudMeasurements: BodyMeasurement[] = Array.isArray(userData?.measurements)
       ? (userData.measurements as BodyMeasurement[])
       : [];
+    const cloudCustomExercises: CustomExercise[] = sanitizeCustomExercises(
+      userData?.customExercises
+    );
     const hasCloudData =
       cloudCycles.length > 0 ||
       cloudLogs.length > 0 ||
       cloudRecovery.length > 0 ||
-      cloudMeasurements.length > 0;
+      cloudMeasurements.length > 0 ||
+      cloudCustomExercises.length > 0;
     const isCloudAccountInitialized =
       Boolean(userData) &&
       (userData?.isInitialized === true || userData?.isMigrated === true);
@@ -299,6 +327,7 @@ export async function checkCloudSyncStatus(userId: string): Promise<CloudSyncSta
       cloudLogs: sanitizeAndDeduplicateLogs(cloudLogs),
       cloudRecovery,
       cloudMeasurements,
+      cloudCustomExercises,
       cloudLastUpdated,
       localLastUpdated: localData.lastUpdated,
       isCloudMigrated,
@@ -307,7 +336,11 @@ export async function checkCloudSyncStatus(userId: string): Promise<CloudSyncSta
       isDeviceMigrated: migratedOnDevice,
     };
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, `users/${userId}`);
+    if (!isFirestoreNetworkError(error)) {
+      handleFirestoreError(error, OperationType.GET, `users/${userId}`);
+    } else {
+      console.warn('[Firestore] Tryb offline — pominięto wstępne sprawdzenie chmury.');
+    }
     const localData = readLocalTrainingData();
     return {
       hasCloudData: false,
@@ -319,6 +352,7 @@ export async function checkCloudSyncStatus(userId: string): Promise<CloudSyncSta
       cloudLogs: [],
       cloudRecovery: [],
       cloudMeasurements: [],
+      cloudCustomExercises: [],
       cloudLastUpdated: null,
       localLastUpdated: localData.lastUpdated,
       isCloudMigrated: false,
@@ -338,6 +372,7 @@ export async function pullCloudDataAndOverwriteLocal(userId: string): Promise<{
   logs: WorkoutLogEntry[];
   recovery: DailyRecoveryData[];
   measurements: BodyMeasurement[];
+  customExercises: CustomExercise[];
   lastUpdated: number;
   hasCloudData: boolean;
 }> {
@@ -368,6 +403,9 @@ export async function pullCloudDataAndOverwriteLocal(userId: string): Promise<{
     const cloudMeasurements: BodyMeasurement[] = Array.isArray(userData?.measurements)
       ? (userData.measurements as BodyMeasurement[])
       : [];
+    const cloudCustomExercises: CustomExercise[] = sanitizeCustomExercises(
+      userData?.customExercises
+    );
     const activeCycleId = userData?.activeCycleId || cloudCycles[0]?.id || '';
     const cloudLastUpdated =
       parseTimestampMillis(userData?.lastUpdated ?? userData?.updatedAt) ?? Date.now();
@@ -376,6 +414,7 @@ export async function pullCloudDataAndOverwriteLocal(userId: string): Promise<{
       cloudLogs.length > 0 ||
       cloudRecovery.length > 0 ||
       cloudMeasurements.length > 0 ||
+      cloudCustomExercises.length > 0 ||
       Boolean(userData);
 
     applyCloudDataToLocalStorage({
@@ -384,6 +423,7 @@ export async function pullCloudDataAndOverwriteLocal(userId: string): Promise<{
       logs: cloudLogs,
       recovery: cloudRecovery,
       measurements: cloudMeasurements,
+      customExercises: cloudCustomExercises,
       lastUpdated: cloudLastUpdated,
     });
     markDeviceMigrated(userId);
@@ -394,6 +434,7 @@ export async function pullCloudDataAndOverwriteLocal(userId: string): Promise<{
       logs: cloudLogs,
       recovery: cloudRecovery,
       measurements: cloudMeasurements,
+      customExercises: cloudCustomExercises,
       lastUpdated: cloudLastUpdated,
       hasCloudData,
     };
@@ -416,6 +457,7 @@ export async function replaceCloudWithLocalData(
     logs: WorkoutLogEntry[];
     recovery: DailyRecoveryData[];
     measurements?: BodyMeasurement[];
+    customExercises?: CustomExercise[];
     lastUpdated: number;
   }
 ): Promise<number> {
@@ -496,13 +538,21 @@ export async function replaceCloudWithLocalData(
       await batch.commit();
     }
 
-    // 5. Update user document with measurements & matching timestamp
+    // 5. Update user document with measurements, customExercises & matching timestamp
     const rawMeasurements =
       localData.measurements !== undefined
         ? localData.measurements
         : readLocalTrainingData().measurements;
     const cleanMeasurements: BodyMeasurement[] = JSON.parse(
       JSON.stringify(Array.isArray(rawMeasurements) ? rawMeasurements : [])
+    );
+
+    const rawCustomExercises =
+      localData.customExercises !== undefined
+        ? localData.customExercises
+        : readLocalTrainingData().customExercises;
+    const cleanCustomExercises: CustomExercise[] = JSON.parse(
+      JSON.stringify(sanitizeCustomExercises(rawCustomExercises))
     );
 
     await setDoc(
@@ -515,13 +565,14 @@ export async function replaceCloudWithLocalData(
         lastUpdated: syncTimestamp,
         updatedAt: new Date(syncTimestamp).toISOString(),
         measurements: cleanMeasurements,
+        customExercises: cleanCustomExercises,
       },
       { merge: true }
     );
 
     writeLocalLastUpdated(syncTimestamp);
     markDeviceMigrated(userId);
-    console.log('[Firestore] Zapisano pełny stan lokalny (w tym pomiary) do chmury.');
+    console.log('[Firestore] Zapisano pełny stan lokalny (w tym pomiary i bazę ćwiczeń) do chmury.');
     return syncTimestamp;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${userId}`);
@@ -540,6 +591,7 @@ export async function uploadLocalDataToCloud(
     logs: WorkoutLogEntry[];
     recovery: DailyRecoveryData[];
     measurements?: BodyMeasurement[];
+    customExercises?: CustomExercise[];
     lastUpdated?: number;
   }
 ): Promise<void> {
@@ -559,6 +611,7 @@ export function applyCloudDataToLocalStorage(data: {
   logs: WorkoutLogEntry[];
   recovery: DailyRecoveryData[];
   measurements?: BodyMeasurement[];
+  customExercises?: CustomExercise[];
   lastUpdated?: number | null;
 }): void {
   try {
@@ -578,6 +631,12 @@ export function applyCloudDataToLocalStorage(data: {
           })
         );
       }
+    }
+    if (data.customExercises !== undefined) {
+      localStorage.setItem(
+        LOCAL_STORAGE_CUSTOM_EXERCISES_KEY,
+        JSON.stringify(sanitizeCustomExercises(data.customExercises))
+      );
     }
     if (data.lastUpdated !== undefined) {
       writeLocalLastUpdated(data.lastUpdated);

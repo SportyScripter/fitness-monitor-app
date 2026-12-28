@@ -40,7 +40,16 @@ export type DayType = 'FBW' | 'RUNNING_HIIT' | 'REST_RECOVERY' | 'WEEKEND_HYROX'
 
 export type ExerciseType = 'STRENGTH' | 'RUNNING' | 'HYROX_STATION' | 'INTERVAL_CARDIO' | 'MOBILITY';
 export type ExerciseCategory = 'strength' | 'cardio';
+export type CustomExerciseCategory = 'STRENGTH' | 'CARDIO';
 export type ExerciseUnit = 'kg' | 'lb' | 'km' | 'm';
+
+export interface CustomExercise {
+  id: string;
+  name: string;
+  muscleGroup?: MuscleGroup;
+  category: CustomExerciseCategory;
+  createdAt: string;
+}
 
 export const RUNNING_TYPES = [
   'Easy Run',
@@ -98,6 +107,7 @@ export interface ExercisePlannedSet {
 
 export interface Exercise {
   id: string;
+  templateId?: string;
   name: string;
   category?: ExerciseCategory;
   muscleGroup?: MuscleGroup;

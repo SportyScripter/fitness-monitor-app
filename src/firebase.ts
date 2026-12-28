@@ -10,8 +10,7 @@ import {
 import {
   initializeFirestore,
   getFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
   doc,
   getDocFromServer
 } from 'firebase/firestore';
@@ -45,15 +44,19 @@ googleProvider.setCustomParameters({
   prompt: 'select_account',
 });
 
-// Initialize Cloud Firestore with offline persistence
+// Initialize Cloud Firestore with resilient long-polling transport (avoids WebChannel
+// streaming failures / code=unavailable in proxied or iframe environments) and memory cache
+// (app offline persistence is managed cleanly via localStorage).
 let firestoreInstance;
 try {
   firestoreInstance = initializeFirestore(
     app,
     {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
+      localCache: memoryLocalCache(),
+      experimentalForceLongPolling: true,
+      experimentalLongPollingOptions: {
+        timeoutSeconds: 20,
+      },
       ignoreUndefinedProperties: true,
     },
     firebaseConfig.firestoreDatabaseId
@@ -83,7 +86,25 @@ export interface FirestoreErrorInfo {
     email?: string | null;
     emailVerified?: boolean | null;
     isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
   };
+}
+
+export function isFirestoreNetworkError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof (error as any).code === 'string' ? (error as any).code.toLowerCase() : '';
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'failed-precondition' ||
+    msg.includes('client is offline') ||
+    msg.includes('could not reach cloud firestore backend') ||
+    msg.includes('code=unavailable')
+  );
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
@@ -94,6 +115,12 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
       email: auth.currentUser?.email,
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
     },
     operationType,
     path,
@@ -104,12 +131,15 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 
 // Connection test helper on boot
 export async function testFirestoreConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore offline cache active.');
+    if (isFirestoreNetworkError(error)) {
+      console.warn('Firestore działa obecnie w trybie offline (brak połączenia z backendem).');
     }
     return false;
   }

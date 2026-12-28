@@ -37,6 +37,7 @@ import {
   LOCAL_STORAGE_ACTIVE_CYCLE_KEY,
   LOCAL_STORAGE_LOGS_KEY,
   LOCAL_STORAGE_RECOVERY_KEY,
+  LOCAL_STORAGE_CUSTOM_EXERCISES_KEY,
   CloudSyncStatus
 } from './services/firestoreService';
 import { appendHyroxTrialToSheet } from './services/sheets';
@@ -50,11 +51,17 @@ import {
   TrainingCycleCatalog,
   Exercise,
   DayType,
+  CustomExercise,
   normalizeMuscleGroup
 } from './types/hyrox';
 import { MASTER_HYROX_WEEK_PLAN, MESOCYCLE_WEEKS } from './data/hyroxPlanData';
 import { DEFAULT_TRAINING_CYCLES } from './data/defaultCycles';
 import { getLocalDateString, extractLogDate, compareLogsDescending } from './utils/dateUtils';
+import {
+  buildCustomExerciseIfMissing,
+  extractMissingCustomExercises,
+  sanitizeCustomExercises
+} from './utils/customExercisesUtils';
 
 type ThemeMode = 'dark' | 'light';
 const THEME_STORAGE_KEY = 'training_app_theme';
@@ -292,6 +299,52 @@ export default function App() {
     }
   });
 
+  // User's Custom Exercises Database initialized from localStorage
+  const [customExercises, setCustomExercises] = useState<CustomExercise[]>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_CUSTOM_EXERCISES_KEY);
+      return saved ? sanitizeCustomExercises(JSON.parse(saved)) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Helper to persist customExercises to localStorage safely
+  const persistCustomExercisesToStorage = (list: CustomExercise[]) => {
+    try {
+      localStorage.setItem(LOCAL_STORAGE_CUSTOM_EXERCISES_KEY, JSON.stringify(list));
+    } catch (e) {
+      console.warn('Błąd zapisu customExercises do localStorage:', e);
+    }
+  };
+
+  // Non-invasive migration helper: scans cycles & logs and appends any missing unique exercises
+  const runNonInvasiveCustomExercisesMigration = (
+    targetCycles: TrainingCycleCatalog[],
+    targetLogs: WorkoutLogEntry[],
+    baseCustomExercises: CustomExercise[]
+  ): CustomExercise[] => {
+    const missing = extractMissingCustomExercises(targetCycles, targetLogs, baseCustomExercises);
+    if (missing.length === 0) return baseCustomExercises;
+    const merged = [...baseCustomExercises, ...missing];
+    persistCustomExercisesToStorage(merged);
+    return merged;
+  };
+
+  // Run one-time non-invasive migration on app startup for existing cycles & logs
+  const hasRunInitialExerciseMigrationRef = useRef(false);
+  useEffect(() => {
+    if (hasRunInitialExerciseMigrationRef.current) return;
+    hasRunInitialExerciseMigrationRef.current = true;
+    setCustomExercises((prev) => {
+      const missing = extractMissingCustomExercises(cyclesList, workoutLogs, prev);
+      if (missing.length === 0) return prev;
+      const merged = [...prev, ...missing];
+      persistCustomExercisesToStorage(merged);
+      return merged;
+    });
+  }, []);
+
   // Timestamp-based Manual Sync State
   const [lastUpdated, setLastUpdated] = useState<number | null>(() => readLocalLastUpdated());
   const [cloudLastUpdated, setCloudLastUpdated] = useState<number | null>(null);
@@ -373,10 +426,16 @@ export default function App() {
           if (hasCloudData) {
             console.log('[Smart Sync] Puste urządzenie — pobieranie stanu startowego z chmury...');
             const syncedTs = status.cloudLastUpdated ?? Date.now();
+            const migratedCustom = runNonInvasiveCustomExercisesMigration(
+              status.cloudCycles,
+              status.cloudLogs,
+              status.cloudCustomExercises || []
+            );
             setCyclesList(status.cloudCycles);
             setActiveCycleId(status.cloudActiveCycleId);
             setWorkoutLogs(status.cloudLogs);
             setRecoveryHistory(status.cloudRecovery);
+            setCustomExercises(migratedCustom);
             setLastUpdated(syncedTs);
             setCloudLastUpdated(status.cloudLastUpdated ?? syncedTs);
             applyCloudDataToLocalStorage({
@@ -385,6 +444,7 @@ export default function App() {
               logs: status.cloudLogs,
               recovery: status.cloudRecovery,
               measurements: status.cloudMeasurements,
+              customExercises: migratedCustom,
               lastUpdated: syncedTs,
             });
             markDeviceMigrated(user.uid);
@@ -399,14 +459,21 @@ export default function App() {
             const initTs = Date.now();
             const defaultCycles = DEFAULT_TRAINING_CYCLES.map((c) => ({ ...c, lastUpdated: initTs }));
             const defaultActive = defaultCycles[0].id;
+            const migratedDefaultCustom = runNonInvasiveCustomExercisesMigration(
+              defaultCycles,
+              [],
+              []
+            );
             setCyclesList(defaultCycles);
             setActiveCycleId(defaultActive);
+            setCustomExercises(migratedDefaultCustom);
             setLastUpdated(initTs);
             applyCloudDataToLocalStorage({
               cycles: defaultCycles,
               activeCycleId: defaultActive,
               logs: [],
               recovery: [],
+              customExercises: migratedDefaultCustom,
               lastUpdated: initTs,
             });
             await replaceCloudWithLocalData(user.uid, {
@@ -414,6 +481,7 @@ export default function App() {
               activeCycleId: defaultActive,
               logs: [],
               recovery: [],
+              customExercises: migratedDefaultCustom,
               lastUpdated: initTs,
             });
             setCloudLastUpdated(initTs);
@@ -499,10 +567,16 @@ export default function App() {
     setSyncActionState({ isLoading: true, action: 'pull', message: null, error: null });
     try {
       const pulled = await pullCloudDataAndOverwriteLocal(user.uid);
+      const migratedCustom = runNonInvasiveCustomExercisesMigration(
+        pulled.cycles,
+        pulled.logs,
+        pulled.customExercises || []
+      );
       setCyclesList(pulled.cycles);
       setActiveCycleId(pulled.activeCycleId);
       setWorkoutLogs(pulled.logs);
       setRecoveryHistory(pulled.recovery);
+      setCustomExercises(migratedCustom);
       setLastUpdated(pulled.lastUpdated);
       setCloudLastUpdated(pulled.lastUpdated);
       setActiveWorkoutDay(null);
@@ -542,6 +616,7 @@ export default function App() {
         logs: workoutLogs,
         recovery: recoveryHistory,
         measurements: localMeasurements,
+        customExercises,
         lastUpdated: syncTs,
       });
       setLastUpdated(savedTs);
@@ -573,6 +648,10 @@ export default function App() {
       const activeIdToUpload = localData.activeCycleId || activeCycleId || cyclesToUpload[0]?.id;
       const logsToUpload = localData.logs.length > 0 ? localData.logs : workoutLogs;
       const recoveryToUpload = localData.recovery.length > 0 ? localData.recovery : recoveryHistory;
+      const customToUpload =
+        localData.customExercises && localData.customExercises.length > 0
+          ? localData.customExercises
+          : customExercises;
       const syncTs = lastUpdated ?? touchLocalLastUpdated();
 
       await replaceCloudWithLocalData(user.uid, {
@@ -581,6 +660,7 @@ export default function App() {
         logs: logsToUpload,
         recovery: recoveryToUpload,
         measurements: localData.measurements,
+        customExercises: customToUpload,
         lastUpdated: syncTs,
       });
 
@@ -603,10 +683,16 @@ export default function App() {
       setConflictModal((prev) => ({ ...prev, isLoading: true }));
       const status = conflictModal.cloudStatus;
       const cloudTs = status.cloudLastUpdated ?? Date.now();
+      const migratedCustom = runNonInvasiveCustomExercisesMigration(
+        status.cloudCycles,
+        status.cloudLogs,
+        status.cloudCustomExercises || []
+      );
       setCyclesList(status.cloudCycles);
       setActiveCycleId(status.cloudActiveCycleId);
       setWorkoutLogs(status.cloudLogs);
       setRecoveryHistory(status.cloudRecovery);
+      setCustomExercises(migratedCustom);
       setLastUpdated(cloudTs);
       setCloudLastUpdated(status.cloudLastUpdated ?? cloudTs);
       applyCloudDataToLocalStorage({
@@ -615,6 +701,7 @@ export default function App() {
         logs: status.cloudLogs,
         recovery: status.cloudRecovery,
         measurements: status.cloudMeasurements,
+        customExercises: migratedCustom,
         lastUpdated: cloudTs,
       });
       markDeviceMigrated(user.uid);
@@ -626,6 +713,18 @@ export default function App() {
       console.error('Błąd pobierania danych z chmury:', err);
       setConflictModal((prev) => ({ ...prev, isLoading: false }));
     }
+  };
+
+  // Auto-register a manually entered exercise into customExercises if not in built-in or custom DB
+  const handleRegisterCustomExercise = (exercise: Exercise) => {
+    setCustomExercises((prev) => {
+      const candidate = buildCustomExerciseIfMissing(exercise, prev);
+      if (!candidate) return prev;
+      const updated = [...prev, candidate];
+      persistCustomExercisesToStorage(updated);
+      touchLocalLastUpdated();
+      return updated;
+    });
   };
 
   // Modals & Drawers
@@ -809,6 +908,23 @@ export default function App() {
 
   // Update exercises from active workout logger session
   const handleUpdateDayExercises = (dayId: string, exercises: Exercise[]) => {
+    if (Array.isArray(exercises) && exercises.length > 0) {
+      setCustomExercises((prev) => {
+        let updated = prev;
+        let changed = false;
+        for (const ex of exercises) {
+          const candidate = buildCustomExerciseIfMissing(ex, updated);
+          if (candidate) {
+            updated = [...updated, candidate];
+            changed = true;
+          }
+        }
+        if (changed) {
+          persistCustomExercisesToStorage(updated);
+        }
+        return updated;
+      });
+    }
     const currentDays = currentWeekDays.map((d) => (d.id === dayId ? { ...d, exercises } : d));
     const updatedCycle: TrainingCycleCatalog = {
       ...activeCycle,
@@ -1535,6 +1651,8 @@ export default function App() {
                 onReorderDays={handleReorderDays}
                 onCopyDayToWeek={handleCopyDayToWeek}
                 onCopyEntireWeekTo={handleCopyEntireWeekTo}
+                customExercises={customExercises}
+                onRegisterCustomExercise={handleRegisterCustomExercise}
               />
             </div>
 

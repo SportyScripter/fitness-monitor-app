@@ -19,12 +19,16 @@ import {
   ExerciseCategory,
   ExerciseUnit,
   ExercisePlannedSet,
+  CustomExercise,
   RUNNING_TYPES,
   RunningType,
   PROFESSIONAL_MUSCLE_GROUPS,
   normalizeMuscleGroup
 } from '../../types/hyrox';
-import { EXERCISE_CATALOG, CatalogExerciseItem } from '../../data/exerciseCatalog';
+import {
+  getUnifiedExerciseCatalog,
+  UnifiedCatalogItem
+} from '../../utils/customExercisesUtils';
 import { formatSpeedForInput, paceToSpeed, speedToPace } from '../../utils/runningUtils';
 
 interface ExerciseEditModalProps {
@@ -33,6 +37,7 @@ interface ExerciseEditModalProps {
   exerciseToEdit?: Exercise | null;
   onSaveExercise: (exercise: Exercise) => void;
   onDeleteExercise?: (exerciseId: string) => void;
+  customExercises?: CustomExercise[];
 }
 
 export interface FormPlannedSet {
@@ -54,6 +59,7 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
   exerciseToEdit,
   onSaveExercise,
   onDeleteExercise,
+  customExercises = [],
 }) => {
   const isEditing = !!exerciseToEdit;
 
@@ -96,10 +102,16 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
 
   // Catalog Picker Helpers
   const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogMuscleFilter, setCatalogMuscleFilter] = useState<'ALL' | MuscleGroup>('ALL');
   const [showCatalog, setShowCatalog] = useState(false);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | undefined>(undefined);
 
   // Initialize or reset state when modal opens or exerciseToEdit changes
   useEffect(() => {
+    setCatalogSearch('');
+    setCatalogMuscleFilter('ALL');
+    setShowCatalog(false);
+    setSelectedTemplateId(exerciseToEdit?.templateId);
     if (exerciseToEdit) {
       const isCardio =
         exerciseToEdit.category === 'cardio' ||
@@ -216,6 +228,7 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
   // Switch between Strength and Cardio modes
   const handleSwitchCategory = (newCat: ExerciseCategory) => {
     setCategory(newCat);
+    setCatalogMuscleFilter('ALL');
     if (newCat === 'cardio') {
       setExerciseType('RUNNING');
       setUnit('m');
@@ -250,19 +263,26 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
     setName(rt);
   };
 
-  // Catalog items filtered by search and current active tab
-  const filteredCatalog = EXERCISE_CATALOG.filter((item) => {
+  // Unified catalog (built-in + customExercises)
+  const unifiedCatalog = getUnifiedExerciseCatalog(customExercises);
+
+  // Catalog items matching active category tab (Siła vs Cardio)
+  const categoryCatalogItems = unifiedCatalog.filter((item) => {
     if (category === 'cardio') {
-      if (item.category !== 'cardio' && !RUNNING_TYPES.includes(item.name as RunningType)) {
-        return false;
-      }
-    } else {
-      if (item.category === 'cardio' || RUNNING_TYPES.includes(item.name as RunningType)) {
+      return item.category === 'cardio';
+    }
+    return item.category !== 'cardio';
+  });
+
+  // Catalog items filtered by search and muscle group
+  const filteredCatalog = categoryCatalogItems.filter((item) => {
+    if (category === 'strength' && catalogMuscleFilter !== 'ALL') {
+      if (!item.muscleGroup || normalizeMuscleGroup(item.muscleGroup) !== catalogMuscleFilter) {
         return false;
       }
     }
-    if (!catalogSearch) return true;
-    const q = catalogSearch.toLowerCase();
+    if (!catalogSearch.trim()) return true;
+    const q = catalogSearch.trim().toLowerCase();
     return (
       item.name.toLowerCase().includes(q) ||
       (item.muscleGroup && item.muscleGroup.toLowerCase().includes(q)) ||
@@ -270,12 +290,17 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
     );
   });
 
-  // Pick an exercise from catalog
-  const handleSelectCatalogItem = (catItem: CatalogExerciseItem) => {
+  // Pick an exercise from unified catalog
+  const handleSelectCatalogItem = (catItem: UnifiedCatalogItem) => {
     const isCardio = catItem.category === 'cardio' || RUNNING_TYPES.includes(catItem.name as RunningType);
+    const prevCategory = category;
+
     if (isCardio) {
       setCategory('cardio');
-      setRunningType((catItem.name as RunningType) || 'Easy Run');
+      const matchRunning = RUNNING_TYPES.find(
+        (rt) => rt.toLowerCase() === catItem.name.toLowerCase()
+      );
+      setRunningType(matchRunning || 'Easy Run');
       setExerciseType('RUNNING');
       setUnit((catItem.distanceUnit as ExerciseUnit) || 'm');
     } else {
@@ -285,30 +310,36 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
     }
 
     setName(catItem.name);
+    setSelectedTemplateId(catItem.id);
     if (catItem.muscleGroup) {
       setMuscleGroup(normalizeMuscleGroup(catItem.muscleGroup));
     }
-    setTempo(catItem.techniqueNotes.includes('tempo') ? '3-0-1-0' : '');
 
-    const initialReps = parseInt(String(catItem.defaultReps).split('-')[0]) || 8;
-    const catPace = catItem.pace || '4:20';
-    const newSets: FormPlannedSet[] = [
-      {
-        setNumber: 1,
-        reps: String(initialReps),
-        weightKg: String(catItem.defaultWeight || 0),
-        rir: String(catItem.defaultRIR ?? 2),
-        rpe: String(catItem.defaultRPE || 8),
-        distance: String(catItem.distance || 800),
-        distanceUnit: catItem.distanceUnit || 'm',
-        pace: catPace,
-        speed: formatSpeedForInput(undefined, catPace),
-        targetHr: String(catItem.targetHr || 165),
-      },
-    ];
-    setSets(newSets);
-    setRestBetweenSetsSec(String(catItem.restSeconds || 90));
-    setTechniqueNotes(catItem.techniqueNotes || '');
+    // When creating a new exercise (or switching category), apply template defaults;
+    // when editing an existing exercise of the same category, preserve existing planned sets & rests.
+    if (!isEditing || prevCategory !== (isCardio ? 'cardio' : 'strength')) {
+      setTempo(catItem.techniqueNotes?.includes('tempo') ? '3-0-1-0' : '');
+      const initialReps = parseInt(String(catItem.defaultReps).split('-')[0], 10) || 8;
+      const catPace = catItem.pace || '4:20';
+      const newSets: FormPlannedSet[] = [
+        {
+          setNumber: 1,
+          reps: String(initialReps),
+          weightKg: String(catItem.defaultWeight || 0),
+          rir: String(catItem.defaultRIR ?? 2),
+          rpe: String(catItem.defaultRPE || 8),
+          distance: String(catItem.distance || 800),
+          distanceUnit: catItem.distanceUnit || 'm',
+          pace: catPace,
+          speed: formatSpeedForInput(undefined, catPace),
+          targetHr: String(catItem.targetHr || 165),
+        },
+      ];
+      setSets(newSets);
+      setRestBetweenSetsSec(String(catItem.restSeconds || 90));
+      setTechniqueNotes(catItem.techniqueNotes || '');
+    }
+
     setShowCatalog(false);
   };
 
@@ -437,6 +468,7 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
 
       savedExercise = {
         id: exerciseToEdit ? exerciseToEdit.id : `ex-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+        ...(selectedTemplateId ? { templateId: selectedTemplateId } : {}),
         name: finalName,
         category: 'cardio',
         exerciseType: 'RUNNING',
@@ -490,6 +522,7 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
 
       savedExercise = {
         id: exerciseToEdit ? exerciseToEdit.id : `ex-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+        ...(selectedTemplateId ? { templateId: selectedTemplateId } : {}),
         name: finalName,
         category: 'strength',
         muscleGroup: normalizeMuscleGroup(muscleGroup),
@@ -599,59 +632,120 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
 
           {/* Quick Catalog Search / Accordion */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="text-[11px] uppercase font-bold text-neutral-300">
-                Wyszukaj z bazy ({category === 'cardio' ? 'biegi' : 'ćwiczenia siłowe'}):
+                Wyszukaj z bazy ({category === 'cardio' ? 'biegi i cardio' : 'siłowe + własne'}):
               </label>
               <button
                 type="button"
                 onClick={() => setShowCatalog(!showCatalog)}
-                className="text-[11px] text-amber-400 font-bold hover:underline cursor-pointer"
+                className="text-[11px] text-amber-400 font-bold hover:underline cursor-pointer shrink-0"
               >
-                {showCatalog ? 'Ukryj bazę' : `Rozwiń katalog (${filteredCatalog.length})`}
+                {showCatalog ? 'Ukryj bazę' : `Rozwiń katalog (${categoryCatalogItems.length})`}
               </button>
             </div>
 
             {showCatalog && (
-              <div className="p-3 bg-neutral-950 rounded-2xl border border-neutral-800 space-y-2 animate-in fade-in">
+              <div className="p-3 bg-neutral-950 rounded-2xl border border-neutral-800 space-y-2.5 animate-in fade-in">
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-3 top-2.5" />
                   <input
                     type="text"
                     placeholder={
                       category === 'cardio'
-                        ? 'Filtruj np. Easy Run, Intervals, Tempo Run, Hill Repeats...'
-                        : 'Filtruj np. Przysiad, Wyciskanie, Lunges, SkiErg...'
+                        ? 'Szukaj po nazwie np. Easy Run, Intervals, Tempo Run...'
+                        : 'Szukaj po nazwie lub partii np. Przysiad, Wyciskanie, Wiosłowanie...'
                     }
                     value={catalogSearch}
                     onChange={(e) => setCatalogSearch(e.target.value)}
-                    className="w-full bg-white text-gray-900 border border-gray-300 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 rounded-xl pl-8 pr-3 py-2 text-xs placeholder:text-gray-400 dark:placeholder:text-neutral-500 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 dark:focus:border-amber-400 dark:focus:ring-amber-400"
+                    className="w-full bg-white text-gray-900 border border-gray-300 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 rounded-xl pl-8 pr-8 py-2 text-xs placeholder:text-gray-400 dark:placeholder:text-neutral-500 focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 dark:focus:border-amber-400 dark:focus:ring-amber-400"
                   />
+                  {catalogSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setCatalogSearch('')}
+                      className="absolute right-2.5 top-2 text-neutral-400 hover:text-white p-0.5 cursor-pointer"
+                      aria-label="Wyczyść wyszukiwanie"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
 
-                <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1 scrollbar-thin">
-                  {filteredCatalog.slice(0, 15).map((item, idx) => (
+                {/* Muscle Group Filter Chips for Strength */}
+                {category === 'strength' && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
                     <button
-                      key={idx}
                       type="button"
-                      onClick={() => handleSelectCatalogItem(item)}
-                      className="w-full text-left p-2 rounded-xl bg-neutral-900/60 hover:bg-neutral-800 border border-neutral-800/80 hover:border-amber-400/50 transition-all flex items-center justify-between gap-2 group cursor-pointer"
+                      onClick={() => setCatalogMuscleFilter('ALL')}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        catalogMuscleFilter === 'ALL'
+                          ? 'bg-amber-400 text-black font-black'
+                          : 'bg-neutral-900 text-neutral-300 border border-neutral-800 hover:border-neutral-700'
+                      }`}
                     >
-                      <div className="min-w-0">
-                        <div className="font-bold text-white text-xs group-hover:text-amber-400 truncate">
-                          {item.name}
-                        </div>
-                        <div className="text-[10px] text-neutral-400">
-                          {item.category === 'cardio'
-                            ? `Bieg • ${item.distance || 800}${item.distanceUnit || 'm'} • Tempo: ${item.pace || '4:20'}`
-                            : `${item.muscleGroup} • ${item.defaultSets} serie x ${item.defaultReps} • ${item.defaultWeight}kg`}
-                        </div>
-                      </div>
-                      <span className="px-2 py-1 rounded bg-amber-400/10 text-amber-400 text-[10px] font-black shrink-0">
-                        Wybierz
-                      </span>
+                      Wszystkie ({categoryCatalogItems.length})
                     </button>
-                  ))}
+                    {PROFESSIONAL_MUSCLE_GROUPS.map((mg) => {
+                      const isActive = catalogMuscleFilter === mg;
+                      return (
+                        <button
+                          key={mg}
+                          type="button"
+                          onClick={() => setCatalogMuscleFilter(mg)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-amber-400 text-black font-black'
+                              : 'bg-neutral-900 text-neutral-300 border border-neutral-800 hover:border-neutral-700'
+                          }`}
+                        >
+                          {mg}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1 scrollbar-thin">
+                  {filteredCatalog.length > 0 ? (
+                    filteredCatalog.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleSelectCatalogItem(item)}
+                        className="w-full text-left p-2 rounded-xl bg-neutral-900/60 hover:bg-neutral-800 border border-neutral-800/80 hover:border-amber-400/50 transition-all flex items-center justify-between gap-2 group cursor-pointer"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-bold text-white text-xs group-hover:text-amber-400 truncate">
+                              {item.name}
+                            </span>
+                            {item.isCustom && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                                Własne
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-neutral-400 truncate">
+                            {item.category === 'cardio'
+                              ? item.isCustom
+                                ? 'Cardio / Bieg • Własna baza użytkownika'
+                                : `Bieg • ${item.distance || 800}${item.distanceUnit || 'm'} • Tempo: ${item.pace || '4:20'}`
+                              : item.isCustom
+                              ? `${item.muscleGroup || 'Ogólne'} • Własna baza użytkownika`
+                              : `${item.muscleGroup} • ${item.defaultSets} serie x ${item.defaultReps} • ${item.defaultWeight}kg`}
+                          </div>
+                        </div>
+                        <span className="px-2 py-1 rounded bg-amber-400/10 text-amber-400 text-[10px] font-black shrink-0">
+                          Wybierz
+                        </span>
+                      </button>
+                    ))
+                  ) : (
+                    <div className="py-4 px-3 text-center text-[11px] text-neutral-400">
+                      Brak pasujących ćwiczeń w bazie. Możesz wpisać własną nazwę poniżej — zostanie automatycznie zapisana w Twojej bazie.
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -669,7 +763,10 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
                   required
                   placeholder="np. Wyciskanie sztangi leżąc"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setSelectedTemplateId(undefined);
+                  }}
                   className="w-full bg-white text-gray-900 border border-gray-300 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 rounded-xl px-3 py-2 font-bold text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 dark:focus:border-amber-400 dark:focus:ring-amber-400"
                 />
               </div>
@@ -719,7 +816,10 @@ export const ExerciseEditModal: React.FC<ExerciseEditModalProps> = ({
                   required
                   placeholder="np. Easy Run, Interwały 6x800m"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setSelectedTemplateId(undefined);
+                  }}
                   className="w-full bg-white text-gray-900 border border-gray-300 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 rounded-xl px-3 py-2 font-bold text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:border-amber-500 dark:focus:border-amber-400 dark:focus:ring-amber-400"
                 />
               </div>
